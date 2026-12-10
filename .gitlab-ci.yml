@@ -6,8 +6,11 @@ stages:
     - deploy
 
 # Prefer the merge request pipeline once a branch has an open MR, so the same
-# validation suite is not run twice for a single push.
+# validation suite is not run twice for a single push. Auto-cancel redundant
+# build/validation pipelines when a newer commit arrives on the same branch/MR.
 workflow:
+    auto_cancel:
+        on_new_commit: interruptible
     rules:
         - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
         - if: '$CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS'
@@ -17,6 +20,9 @@ workflow:
               S360_PURPOSE: baseline
               S360_CHECK_KEY: "$S360_BASELINE_KEY"
         - if: '$CI_COMMIT_BRANCH'
+
+default:
+    interruptible: true
 
 before_script:
     - |
@@ -193,6 +199,8 @@ pack:
 
 deploy_local_nuget:
     stage: deploy
+    interruptible: false
+    resource_group: deploy-local-nuget-$CI_COMMIT_REF_SLUG
     environment: production
     needs:
         - pack
@@ -208,6 +216,8 @@ deploy_local_nuget:
 
 deploy_public_nuget:
     stage: deploy
+    interruptible: false
+    resource_group: deploy-public-nuget-$CI_COMMIT_REF_SLUG
     environment: production
     needs:
         - pack
@@ -223,6 +233,8 @@ deploy_public_nuget:
 
 deploy_docker_all:
     stage: deploy
+    interruptible: false
+    resource_group: deploy-docker-$CI_COMMIT_REF_SLUG
     timeout: 3h
     retry:
         max: 2
