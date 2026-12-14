@@ -45,29 +45,46 @@ command -v jb || { echo "Required tool 'jb' is missing." >&2; exit 1; }
 
 echo "Restoring dependencies..."
 dotnet restore --no-cache --configfile nuget.config || \
-(echo "Restore failed. Retrying in 10 seconds..." && sleep 10 && dotnet restore --no-cache --configfile nuget.config)
+(echo "Restore failed. Retrying in 10 seconds..." && sleep 10 && dotnet restore --no-cache --configfile nuget.config) || \
+{ echo -e "${RED}Linting FAILED! dotnet restore failed.${NC}" >&2; exit 1; }
 
 echo "Running ReSharper Code Inspection..."
 # 3 times retry because sometimes the first time will fail (copied from CI)
-if ! jb inspectcode ./*.sln --output=analyze_output.xml --build -f=xml &> /dev/null; then
-    echo "First attempt failed, retrying..."
-    if ! jb inspectcode ./*.sln --output=analyze_output.xml --build -f=xml &> /dev/null; then
-        echo "Second attempt failed, retrying..."
-        jb inspectcode ./*.sln --output=analyze_output.xml --build -f=xml &> /dev/null
+inspect_succeeded=0
+for attempt in 1 2 3; do
+    rm -f analyze_output.xml
+    if jb inspectcode ./*.sln --output=analyze_output.xml --build -f=xml &> /dev/null && [ -s analyze_output.xml ]; then
+        inspect_succeeded=1
+        break
     fi
+    if [ "$attempt" -lt 3 ]; then
+        echo "Attempt $attempt failed, retrying..."
+    fi
+done
+
+if [ "$inspect_succeeded" -ne 1 ]; then
+    echo -e "${RED}Linting FAILED! ReSharper Code Inspection failed to generate analyze_output.xml after 3 attempts.${NC}" >&2
+    exit 1
+fi
+
+if ! grep -q '<Report' analyze_output.xml || ! grep -q '</Report>' analyze_output.xml; then
+    echo -e "${RED}Linting FAILED! ReSharper report analyze_output.xml is invalid or incomplete.${NC}" >&2
+    exit 1
 fi
 
 echo "Filtering known false positives..."
 # Current filters from .gitlab-ci.yml
-sed -i '/InconsistentNaming/d' analyze_output.xml
-sed -i '/AssignNullToNotNullAttribute/d' analyze_output.xml
-sed -i '/UnusedAutoPropertyAccessor/d' analyze_output.xml
-sed -i '/DuplicateResource/d' analyze_output.xml
-sed -i '/NotOverriddenInSpecificCulture/d' analyze_output.xml
+sed -i '/InconsistentNaming/d' analyze_output.xml || exit 1
+sed -i '/AssignNullToNotNullAttribute/d' analyze_output.xml || exit 1
+sed -i '/UnusedAutoPropertyAccessor/d' analyze_output.xml || exit 1
+sed -i '/DuplicateResource/d' analyze_output.xml || exit 1
+sed -i '/NotOverriddenInSpecificCulture/d' analyze_output.xml || exit 1
 
 # Check for warnings
 # Mimic .gitlab-ci.yml logic: Fail if 'WARNING' string is found.
-if grep -q 'WARNING' analyze_output.xml; then
+grep -q 'WARNING' analyze_output.xml
+grep_status=$?
+if [ "$grep_status" -eq 0 ]; then
     echo -e "${RED}Linting FAILED!${NC}"
     echo "Issues found:"
 
@@ -103,6 +120,9 @@ if grep -q 'WARNING' analyze_output.xml; then
     fi
 
     exit 1
-else
+elif [ "$grep_status" -eq 1 ]; then
     echo -e "${GREEN}Linting PASSED! No warnings found.${NC}"
+else
+    echo -e "${RED}Linting FAILED! Unable to inspect analyze_output.xml.${NC}" >&2
+    exit 1
 fi
