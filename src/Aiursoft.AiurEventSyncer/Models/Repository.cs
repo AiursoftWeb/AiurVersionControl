@@ -20,7 +20,9 @@ namespace Aiursoft.AiurEventSyncer.Models
 
         private readonly InOutDatabase<Commit<T>> _commits;
         private readonly AsyncObservable<List<Commit<T>>> _subscribersManager = new();
+        private readonly AsyncObservable<(long Sequence, List<Commit<T>> Commits)> _sequencedSubscribersManager = new();
         private readonly TaskQueue _notifyingQueue = new();
+        private long _appendSequence;
 
         public Repository(InOutDatabase<Commit<T>> dbProvider = null)
         {
@@ -33,6 +35,26 @@ namespace Aiursoft.AiurEventSyncer.Models
             await _notifyingQueue.WaitAsync();
         }
 
+        public (List<Commit<T>> Snapshot, ISubscription Subscription) SnapshotAndSubscribe(
+            string startPosition,
+            Func<List<Commit<T>>, Task> onNewCommits)
+        {
+            lock (this)
+            {
+                var snapshot = _commits.GetCommitsAfterId<Commit<T>, T>(startPosition).ToList();
+                var snapshotSequence = _appendSequence;
+                var subscription = _sequencedSubscribersManager.Subscribe(async update =>
+                {
+                    if (update.Sequence <= snapshotSequence)
+                    {
+                        return;
+                    }
+                    await onNewCommits(update.Commits);
+                });
+                return (snapshot, subscription);
+            }
+        }
+
         public void Commit(T content)
         {
             CommitObject(new Commit<T> { Item = content });
@@ -40,16 +62,23 @@ namespace Aiursoft.AiurEventSyncer.Models
 
         public void CommitObject(Commit<T> commitObject)
         {
+            var newCommits = new List<Commit<T>> { commitObject };
             lock (this)
             {
-                _commits.Add(commitObject); 
+                _commits.Add(commitObject);
+                QueueSequencedBroadcast(++_appendSequence, newCommits);
             }
-            OnAppendCommits([commitObject]);
+            OnAppendCommits(newCommits);
         }
 
         protected virtual void OnAppendCommits(List<Commit<T>> newCommits)
         {
             _notifyingQueue.QueueNew(() => _subscribersManager.BroadcastAsync(newCommits));
+        }
+
+        private void QueueSequencedBroadcast(long sequence, List<Commit<T>> newCommits)
+        {
+            _notifyingQueue.QueueNew(() => _sequencedSubscribersManager.BroadcastAsync((sequence, newCommits)));
         }
 
         public void OnPulled(IEnumerable<Commit<T>> subtraction, IRemote<T> remoteRecord)
@@ -94,6 +123,10 @@ namespace Aiursoft.AiurEventSyncer.Models
                         inserted = true;
                     }
                 }
+                if (newCommitsAppended.Any())
+                {
+                    QueueSequencedBroadcast(++_appendSequence, newCommitsAppended);
+                }
             }
             if (newCommitsAppended.Any())
             {
@@ -132,6 +165,10 @@ namespace Aiursoft.AiurEventSyncer.Models
                 {
                     OnPushedCommit(commit);
                     newCommitsAppended.Add(commit);
+                }
+                if (newCommitsAppended.Any())
+                {
+                    QueueSequencedBroadcast(++_appendSequence, newCommitsAppended);
                 }
             }
             if (newCommitsAppended.Any())

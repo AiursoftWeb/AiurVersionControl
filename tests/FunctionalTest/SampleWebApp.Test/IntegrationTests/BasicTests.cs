@@ -1,5 +1,6 @@
 ﻿using Aiursoft.AiurEventSyncer.Models;
 using Aiursoft.AiurEventSyncer.Remotes;
+using Aiursoft.AiurObserver;
 using Aiursoft.CSTools.Tools;
 using Microsoft.Extensions.Hosting;
 using SampleWebApp.Models;
@@ -343,6 +344,105 @@ namespace SampleWebApp.Test.IntegrationTests
             repo.Assert(
                 new LogItem { Message = "1" },
                 new LogItem { Message = "2" });
+        }
+
+        [TestMethod]
+        public async Task WebSocketAttachDuringQueuedBroadcastDoesNotDuplicateCommits()
+        {
+            // Ensure the server-side RepositoryContainer is instantiated before inspecting it.
+            var warmup = new Repository<LogItem>();
+            var warmupRemote = await new WebSocketRemote<LogItem>(_endpointUrl).AttachAsync(warmup);
+            var serverRepo = RepositoryContainer.GetRepositoryForTest();
+            var subscriber = new Repository<LogItem>();
+            var firstBroadcastStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseBroadcast = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            var blocker = serverRepo.AppendCommitsHappened.Subscribe(async _ =>
+            {
+                if (firstBroadcastStarted.TrySetResult())
+                {
+                    await releaseBroadcast.Task;
+                }
+            });
+
+            try
+            {
+                // Commit G blocks the notification queue while H is already committed on the server.
+                serverRepo.Commit(new LogItem { Message = "G" });
+                await firstBroadcastStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                serverRepo.Commit(new LogItem { Message = "H" });
+
+                await new WebSocketRemote<LogItem>(_endpointUrl).AttachAsync(subscriber);
+                // Wait until the initial pull [G, H] arrives while H's live broadcast is still queued.
+                subscriber.Assert(
+                    new LogItem { Message = "G" },
+                    new LogItem { Message = "H" });
+                releaseBroadcast.SetResult();
+
+                serverRepo.Commit(new LogItem { Message = "X" });
+                serverRepo.Commit(new LogItem { Message = "Z" });
+                await serverRepo.WaitAsync();
+
+                subscriber.Assert(
+                    new LogItem { Message = "G" },
+                    new LogItem { Message = "H" },
+                    new LogItem { Message = "X" },
+                    new LogItem { Message = "Z" });
+                Assert.HasCount(4, subscriber.Commits);
+            }
+            finally
+            {
+                releaseBroadcast.TrySetResult();
+                blocker.Unsubscribe();
+                await warmupRemote.DetachAsync();
+            }
+        }
+
+        [TestMethod]
+        public async Task WebSocketReconnectWithStartPositionDuringQueuedBroadcastDoesNotDuplicateCommits()
+        {
+            var subscriber = new Repository<LogItem>();
+            var remote = await new WebSocketRemote<LogItem>(_endpointUrl).AttachAsync(subscriber);
+            var serverRepo = RepositoryContainer.GetRepositoryForTest();
+
+            serverRepo.Commit(new LogItem { Message = "G" });
+            subscriber.Assert(new LogItem { Message = "G" });
+            await remote.DetachAsync();
+
+            var firstBroadcastStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseBroadcast = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var blocker = serverRepo.AppendCommitsHappened.Subscribe(async _ =>
+            {
+                if (firstBroadcastStarted.TrySetResult())
+                {
+                    await releaseBroadcast.Task;
+                }
+            });
+
+            try
+            {
+                serverRepo.Commit(new LogItem { Message = "H" });
+                await firstBroadcastStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                serverRepo.Commit(new LogItem { Message = "X" });
+
+                await remote.AttachAsync(subscriber);
+                releaseBroadcast.SetResult();
+
+                serverRepo.Commit(new LogItem { Message = "Z" });
+                await serverRepo.WaitAsync();
+
+                subscriber.Assert(
+                    new LogItem { Message = "G" },
+                    new LogItem { Message = "H" },
+                    new LogItem { Message = "X" },
+                    new LogItem { Message = "Z" });
+                Assert.HasCount(4, subscriber.Commits);
+            }
+            finally
+            {
+                releaseBroadcast.TrySetResult();
+                blocker.Unsubscribe();
+            }
         }
     }
 

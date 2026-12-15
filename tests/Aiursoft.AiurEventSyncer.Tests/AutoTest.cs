@@ -221,5 +221,45 @@ namespace Aiursoft.AiurEventSyncer.Tests
             await subscription.AttachAsync(subscriber);
             subscriber.Assert(5, 10, 100, 200);
         }
+
+        [TestMethod]
+        public async Task AttachDuringQueuedBroadcastDoesNotDuplicateCommits()
+        {
+            var server = new Repository<string>();
+            var subscriber = new Repository<string>();
+            var firstBroadcastStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseBroadcast = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            var blocker = server.AppendCommitsHappened.Subscribe(async _ =>
+            {
+                if (firstBroadcastStarted.TrySetResult())
+                {
+                    await releaseBroadcast.Task;
+                }
+            });
+
+            try
+            {
+                // Commit G starts the blocked broadcast; commit H stays queued in _notifyingQueue
+                // even though both G and H are already in server.Commits.
+                server.Commit("G");
+                await firstBroadcastStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                server.Commit("H");
+
+                await new ObjectRemote<string>(server, false, true).AttachAsync(subscriber);
+                releaseBroadcast.SetResult();
+
+                server.Commit("X");
+                server.Commit("Z");
+                await server.WaitAsync();
+
+                subscriber.Assert("G", "H", "X", "Z");
+            }
+            finally
+            {
+                releaseBroadcast.TrySetResult();
+                blocker.Unsubscribe();
+            }
+        }
     }
 }

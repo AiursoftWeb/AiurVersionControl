@@ -1,4 +1,5 @@
 ﻿using Aiursoft.AiurEventSyncer.Abstract;
+using Aiursoft.AiurEventSyncer.Models;
 using Aiursoft.AiurEventSyncer.Tools;
 using Aiursoft.AiurObserver;
 
@@ -28,12 +29,61 @@ namespace Aiursoft.AiurEventSyncer.ConnectionProviders
 
         public async Task PullAndMonitor(Func<List<Commit<T>>, Task> onData, Func<string> startPositionFactory, Func<Task> onConnected, bool monitorInCurrentThread)
         {
-            _subscription = _fakeRemoteRepository.AppendCommitsHappened.Subscribe(onData);
-            var pulledData = await Download(startPositionFactory());
-            if (pulledData.Any())
+            var deliveryLock = new SemaphoreSlim(1, 1);
+            await deliveryLock.WaitAsync();
+            try
             {
-                await onData(pulledData);
+                List<Commit<T>> pulledData;
+                if (_fakeRemoteRepository is Repository<T> repo)
+                {
+                    var (snapshot, subscription) = repo.SnapshotAndSubscribe(startPositionFactory(), async newCommits =>
+                    {
+                        await deliveryLock.WaitAsync();
+                        try
+                        {
+                            if (newCommits.Any())
+                            {
+                                await onData(newCommits);
+                            }
+                        }
+                        finally
+                        {
+                            deliveryLock.Release();
+                        }
+                    });
+                    pulledData = snapshot;
+                    _subscription = subscription;
+                }
+                else
+                {
+                    _subscription = _fakeRemoteRepository.AppendCommitsHappened.Subscribe(async newCommits =>
+                    {
+                        await deliveryLock.WaitAsync();
+                        try
+                        {
+                            if (newCommits.Any())
+                            {
+                                await onData(newCommits);
+                            }
+                        }
+                        finally
+                        {
+                            deliveryLock.Release();
+                        }
+                    });
+                    pulledData = await Download(startPositionFactory());
+                }
+
+                if (pulledData.Any())
+                {
+                    await onData(pulledData);
+                }
             }
+            finally
+            {
+                deliveryLock.Release();
+            }
+
             await onConnected();
             if (monitorInCurrentThread)
             {

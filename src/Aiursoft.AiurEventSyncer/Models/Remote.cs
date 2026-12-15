@@ -49,8 +49,14 @@ namespace Aiursoft.AiurEventSyncer.Models
                 await ConnectionProvider.PullAndMonitor(onData: async data =>
                 {
                     await PullLock.WaitAsync();
-                    ContextRepository.OnPulled(data.ToList(), this);
-                    PullLock.Release();
+                    try
+                    {
+                        ContextRepository.OnPulled(data.ToList(), this);
+                    }
+                    finally
+                    {
+                        PullLock.Release();
+                    }
                 }, () =>
                 {
                     lock (StateLock)
@@ -79,24 +85,30 @@ namespace Aiursoft.AiurEventSyncer.Models
         public async Task PushAsync()
         {
             await PushLock.WaitAsync();
-            Commit<T> currentPushPointer;
-            lock (StateLock)
+            try
             {
-                currentPushPointer = PushPointer;
-            }
-            var commitsToPush = ContextRepository.Commits.GetAllAfter(currentPushPointer).ToList();
-            if (commitsToPush.Any())
-            {
-                var uploaded = await ConnectionProvider.Upload(commitsToPush);
-                if(uploaded)
+                Commit<T> currentPushPointer;
+                lock (StateLock)
                 {
-                    lock (StateLock)
+                    currentPushPointer = PushPointer;
+                }
+                var commitsToPush = ContextRepository.Commits.GetAllAfter(currentPushPointer).ToList();
+                if (commitsToPush.Any())
+                {
+                    var uploaded = await ConnectionProvider.Upload(commitsToPush);
+                    if (uploaded)
                     {
-                        PushPointer = commitsToPush.Last();
+                        lock (StateLock)
+                        {
+                            PushPointer = commitsToPush.Last();
+                        }
                     }
                 }
             }
-            PushLock.Release();
+            finally
+            {
+                PushLock.Release();
+            }
         }
 
         public async Task PullAsync()
@@ -106,24 +118,36 @@ namespace Aiursoft.AiurEventSyncer.Models
                 throw new ArgumentNullException(nameof(ContextRepository), "Please add this remote to a repository.");
             }
             await PullLock.WaitAsync();
-            string currentPullPointerId;
-            lock (StateLock)
+            try
             {
-                currentPullPointerId = PullPointer?.Id;
+                string currentPullPointerId;
+                lock (StateLock)
+                {
+                    currentPullPointerId = PullPointer?.Id;
+                }
+                var downloadResult = await ConnectionProvider.Download(currentPullPointerId);
+                if (downloadResult.Any())
+                {
+                    ContextRepository.OnPulled(downloadResult, this);
+                }
             }
-            var downloadResult = await ConnectionProvider.Download(currentPullPointerId);
-            if (downloadResult.Any())
+            finally
             {
-                ContextRepository.OnPulled(downloadResult, this);
+                PullLock.Release();
             }
-            PullLock.Release();
         }
 
         public async Task StopMonitoring()
         {
             await PushLock.WaitAsync();
-            await ConnectionProvider.Disconnect();
-            PushLock.Release();
+            try
+            {
+                await ConnectionProvider.Disconnect();
+            }
+            finally
+            {
+                PushLock.Release();
+            }
         }
 
         public virtual void OnPullPointerMovedForwardOnce(Commit<T> pointer)
