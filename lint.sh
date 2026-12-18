@@ -6,8 +6,24 @@ security_failed=0
 check_security_baseline() {
     local description="$1"
     local pattern="$2"
+    local include="${3:-*.cs}"
+    shift 2
+    if [ "$#" -gt 0 ]; then shift; fi
+    local targets=("$@")
+    if [ "${#targets[@]}" -eq 0 ]; then
+        targets=(src)
+    fi
+    local existing_targets=()
+    for target in "${targets[@]}"; do
+        if [ -e "$target" ]; then
+            existing_targets+=("$target")
+        fi
+    done
+    if [ "${#existing_targets[@]}" -eq 0 ]; then
+        return 0
+    fi
     local matches
-    matches=$(grep -RInE --include='*.cs' "$pattern" src || true)
+    matches=$(grep -RInE --include="$include" "$pattern" "${existing_targets[@]}" || true)
     if [ -n "$matches" ]; then
         echo "$description"
         echo "$matches"
@@ -21,6 +37,10 @@ check_security_baseline "Generic file responses must not hard-code inline delive
 check_security_baseline "Generic WebFile must remain attachment-only." 'bool[[:space:]]+inline'
 check_security_baseline "Physical path boundaries must not use string prefix checks." 'physicalPath\.StartsWith\(root'
 check_security_baseline "OIDC subjects must not bind through preferred_username." 'FindByNameAsync\(username\)'
+check_security_baseline "OIDC SaveTokens must remain disabled to prevent oversized external cookies." 'SaveTokens[[:space:]]*=[[:space:]]*true'
+check_security_baseline "SQLite Cache=Shared is forbidden in source code." '[Cc]ache[[:space:]]*=[[:space:]]*[Ss]hared' '*.cs' src
+check_security_baseline "SQLite Cache=Shared is forbidden in configuration." '[Cc]ache[[:space:]]*=[[:space:]]*[Ss]hared' '*.json' src
+check_security_baseline "Moq is forbidden in project dependencies." '<PackageReference[^>]*Include="Moq"' '*.csproj' src tests
 
 if [ "$security_failed" -ne 0 ]; then
     exit 1
